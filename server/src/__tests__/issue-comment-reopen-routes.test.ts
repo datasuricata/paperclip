@@ -190,7 +190,10 @@ async function normalizePolicy(input: {
   return normalizeIssueExecutionPolicy(input);
 }
 
-function makeIssue(status: "todo" | "done" | "blocked" | "cancelled" | "in_progress") {
+function makeIssue(
+  status: "todo" | "done" | "blocked" | "cancelled" | "in_progress",
+  overrides: Record<string, unknown> = {},
+) {
   return {
     id: "11111111-1111-4111-8111-111111111111",
     companyId: "company-1",
@@ -200,6 +203,8 @@ function makeIssue(status: "todo" | "done" | "blocked" | "cancelled" | "in_progr
     createdByUserId: "local-board",
     identifier: "PAP-580",
     title: "Comment reopen default",
+    originKind: "manual",
+    ...overrides,
   };
 }
 
@@ -1145,6 +1150,71 @@ describe.sequential("issue comment reopen routes", () => {
     expect(res.status).toBe(201);
     expect(mockIssueService.update).not.toHaveBeenCalled();
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("keeps human comments on done routine_execution issues inert", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue("done", { originKind: "routine_execution", originRunId: "run-routine-1" }),
+    );
+
+    const postRes = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "thanks for the hygiene report" });
+
+    expect(postRes.status).toBe(201);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+
+    mockHeartbeatService.wakeup.mockClear();
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue("done", { originKind: "routine_execution", originRunId: "run-routine-1" }),
+    );
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("done", { originKind: "routine_execution", originRunId: "run-routine-1" }),
+      ...patch,
+    }));
+
+    const patchRes = await request(await installActor(createApp()))
+      .patch("/api/issues/11111111-1111-4111-8111-111111111111")
+      .send({ comment: "acknowledged" });
+
+    expect(patchRes.status).toBe(200);
+    expect(mockIssueService.update).not.toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      expect.objectContaining({ status: "todo" }),
+    );
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
+  it("reopens done routine_execution issues when resume intent is explicit", async () => {
+    mockIssueService.getById.mockResolvedValue(
+      makeIssue("done", { originKind: "routine_execution", originRunId: "run-routine-1" }),
+    );
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...makeIssue("done", { originKind: "routine_execution", originRunId: "run-routine-1" }),
+      ...patch,
+    }));
+
+    const res = await request(await installActor(createApp()))
+      .post("/api/issues/11111111-1111-4111-8111-111111111111/comments")
+      .send({ body: "please rerun hygiene", resume: true });
+
+    expect(res.status).toBe(201);
+    expect(mockIssueService.update).toHaveBeenCalledWith(
+      "11111111-1111-4111-8111-111111111111",
+      { status: "todo" },
+    );
+    await waitForWakeup(() => expect(mockHeartbeatService.wakeup).toHaveBeenCalledWith(
+      "22222222-2222-4222-8222-222222222222",
+      expect.objectContaining({
+        reason: "issue_reopened_via_comment",
+        payload: expect.objectContaining({
+          reopenedFrom: "done",
+          resumeIntent: true,
+          followUpRequested: true,
+        }),
+      }),
+    ));
   });
 
   it("explicit same-agent resume comments reopen closed issues and mark the wake payload", async () => {
